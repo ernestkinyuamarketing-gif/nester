@@ -121,6 +121,71 @@ async function processContentHtml(html, imgDir, usedImages) {
   return html;
 }
 
+function htmlToText(html) {
+  return html
+    .replace(/<\/(p|li|ul|ol|div|blockquote|h\d)>|<br\s*\/?>/gi, " ")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Reads the post's "Frequently asked questions" (or "FAQ") section — an <h2>
+// followed by one <h3> per question — into question/answer pairs for FAQPage
+// structured data. Posts without such a section return an empty list.
+export function extractFaq(contentHtml) {
+  const start = contentHtml.search(/<h2[^>]*>\s*(frequently asked questions|faqs?)\b[^<]*<\/h2>/i);
+  if (start === -1) return [];
+  const afterHeading = contentHtml.indexOf("</h2>", start) + 5;
+  const nextH2 = contentHtml.indexOf("<h2", afterHeading);
+  const section = contentHtml.slice(afterHeading, nextH2 === -1 ? undefined : nextH2);
+
+  return section
+    .split(/<h3[^>]*>/i)
+    .slice(1)
+    .map((chunk) => {
+      const [questionHtml, answerHtml = ""] = chunk.split(/<\/h3>/i);
+      return { question: htmlToText(questionHtml), answer: htmlToText(answerHtml) };
+    })
+    .filter((qa) => qa.question && qa.answer);
+}
+
+const STOPWORDS = new Set(
+  "a an and are as at be by can do does for from how i in is it its of on or should the this to vs what when which why with you your new guide 2025 2026 2027".split(" ")
+);
+
+function keywords(text) {
+  return new Set(
+    text
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length > 1 && !STOPWORDS.has(w))
+  );
+}
+
+// Picks the posts most related to `post`: shared Notion Tags count most, then
+// shared words in the title and excerpt; ties go to the newer post. Always
+// returns up to `count` posts so every article links onward.
+export function relatedPosts(post, posts, count = 3) {
+  const ownWords = keywords(`${post.title} ${post.excerpt}`);
+  const ownTags = new Set(post.tags || []);
+  return posts
+    .filter((p) => p.slug !== post.slug)
+    .map((p) => {
+      const sharedTags = (p.tags || []).filter((t) => ownTags.has(t)).length;
+      const sharedWords = [...keywords(`${p.title} ${p.excerpt}`)].filter((w) => ownWords.has(w)).length;
+      return { p, score: sharedTags * 5 + sharedWords };
+    })
+    .sort((a, b) => b.score - a.score || b.p.date.localeCompare(a.p.date))
+    .slice(0, count)
+    .map(({ p }) => p);
+}
+
 // Embeds JSON-LD safely inside a <script> tag.
 function jsonLdScript(data) {
   return `<script type="application/ld+json">\n${JSON.stringify(data, null, 2).replace(/</g, "\\u003c")}\n</script>`;
@@ -279,7 +344,16 @@ ${bodyHtml}
 `;
 }
 
-export function postPageBody({ title, dateLabel, author, excerpt, cover, contentHtml }) {
+function postCard(p) {
+  return `      <a href="/blog/${p.slug}.html" class="card" style="display:block; text-decoration:none;">
+        ${p.cover ? `<img src="${escapeHtml(p.cover.src)}" alt="${escapeHtml(p.title)}"${imgSizeAttrs(p.cover)} loading="lazy" decoding="async" style="width:100%; height:180px; object-fit:cover; border-radius:8px; margin-bottom:16px;">` : ""}
+        <p class="eyebrow" style="margin-bottom:8px;">${p.dateLabel}</p>
+        <h3>${escapeHtml(p.title)}</h3>
+        <p>${escapeHtml(p.excerpt)}</p>
+      </a>`;
+}
+
+export function postPageBody({ title, dateLabel, author, excerpt, cover, contentHtml, related = [] }) {
   const byline = [dateLabel, author && `By ${escapeHtml(author)}`].filter(Boolean).join(" · ");
   return `<section class="hero" id="main-content" style="padding: 88px 0 56px;">
   <div class="container" style="grid-template-columns: 1fr; text-align:left;">
@@ -306,7 +380,20 @@ export function postPageBody({ title, dateLabel, author, excerpt, cover, content
     </div>
   </div>
 </section>
-
+${
+  related.length
+    ? `
+<section style="padding-top: 0;" aria-labelledby="related-heading">
+  <div class="container">
+    <h2 id="related-heading" style="margin-bottom:24px;">Keep reading</h2>
+    <div class="grid grid-3 reveal">
+${related.map((p) => postCard(p)).join("\n")}
+    </div>
+  </div>
+</section>
+`
+    : ""
+}
 <section style="padding-top: 0;">
   <div class="container reveal">
     <div class="cta-banner">
@@ -319,16 +406,7 @@ export function postPageBody({ title, dateLabel, author, excerpt, cover, content
 }
 
 export function indexPageBody(posts) {
-  const cards = posts
-    .map(
-      (p) => `      <a href="/blog/${p.slug}.html" class="card" style="display:block; text-decoration:none;">
-        ${p.cover ? `<img src="${escapeHtml(p.cover.src)}" alt="${escapeHtml(p.title)}"${imgSizeAttrs(p.cover)} loading="lazy" decoding="async" style="width:100%; height:180px; object-fit:cover; border-radius:8px; margin-bottom:16px;">` : ""}
-        <p class="eyebrow" style="margin-bottom:8px;">${p.dateLabel}</p>
-        <h3>${escapeHtml(p.title)}</h3>
-        <p>${escapeHtml(p.excerpt)}</p>
-      </a>`
-    )
-    .join("\n");
+  const cards = posts.map((p) => postCard(p)).join("\n");
 
   return `<section class="hero" id="main-content" style="padding: 88px 0 56px;">
   <div class="container" style="grid-template-columns: 1fr; text-align:left;">
@@ -440,8 +518,59 @@ export async function build({ notion, n2m, databaseId, root = ROOT }) {
     const mdString = n2m.toMarkdownString(mdBlocks);
     const contentHtml = await processContentHtml(marked.parse(mdString.parent || ""), imgDir, usedImages);
 
-    const dateLabel = formatDate(date);
+    const tags = (props.Tags?.multi_select || []).map((t) => t.name);
+    pageFiles.add(`${slug}.html`);
+    posts.push({
+      title, slug, excerpt, author, date, updated, canonical, cover, contentHtml, tags,
+      dateLabel: formatDate(date),
+      lastEdited: page.last_edited_time,
+    });
+  }
+
+  // Second pass: every post is known, so each page can link to related ones.
+  for (const post of posts) {
+    const { title, slug, excerpt, author, date, canonical, cover, contentHtml, dateLabel } = post;
     const image = cover ? absoluteUrl(cover.src) : `${SITE_URL}/assets/images/og-image.png`;
+    const faq = extractFaq(contentHtml);
+
+    const jsonLd = [
+      {
+        "@context": "https://schema.org",
+        "@type": "BlogPosting",
+        headline: title,
+        description: excerpt || title,
+        image,
+        datePublished: date,
+        dateModified: post.lastEdited,
+        author: { "@type": "Person", name: author, url: `${SITE_URL}/about.html` },
+        publisher: {
+          "@type": "Organization",
+          name: "Nester",
+          logo: { "@type": "ImageObject", url: `${SITE_URL}/assets/images/nester-icon.png` },
+        },
+        mainEntityOfPage: canonical,
+      },
+      {
+        "@context": "https://schema.org",
+        "@type": "BreadcrumbList",
+        itemListElement: [
+          { "@type": "ListItem", position: 1, name: "Home", item: `${SITE_URL}/` },
+          { "@type": "ListItem", position: 2, name: "Blog", item: `${SITE_URL}/blog/index.html` },
+          { "@type": "ListItem", position: 3, name: title, item: canonical },
+        ],
+      },
+    ];
+    if (faq.length) {
+      jsonLd.push({
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        mainEntity: faq.map(({ question, answer }) => ({
+          "@type": "Question",
+          name: question,
+          acceptedAnswer: { "@type": "Answer", text: answer },
+        })),
+      });
+    }
 
     const html = pageShell({
       title: `${title} | Nester Blog`,
@@ -449,41 +578,12 @@ export async function build({ notion, n2m, databaseId, root = ROOT }) {
       canonical,
       ogImage: cover?.src,
       activeBlog: true,
-      jsonLd: [
-        {
-          "@context": "https://schema.org",
-          "@type": "BlogPosting",
-          headline: title,
-          description: excerpt || title,
-          image,
-          datePublished: date,
-          dateModified: page.last_edited_time,
-          author: { "@type": "Person", name: author, url: `${SITE_URL}/about.html` },
-          publisher: {
-            "@type": "Organization",
-            name: "Nester",
-            logo: { "@type": "ImageObject", url: `${SITE_URL}/assets/images/nester-icon.png` },
-          },
-          mainEntityOfPage: canonical,
-        },
-        {
-          "@context": "https://schema.org",
-          "@type": "BreadcrumbList",
-          itemListElement: [
-            { "@type": "ListItem", position: 1, name: "Home", item: `${SITE_URL}/` },
-            { "@type": "ListItem", position: 2, name: "Blog", item: `${SITE_URL}/blog/index.html` },
-            { "@type": "ListItem", position: 3, name: title, item: canonical },
-          ],
-        },
-      ],
-      bodyHtml: postPageBody({ title, dateLabel, author, excerpt, cover, contentHtml }),
+      jsonLd,
+      bodyHtml: postPageBody({ title, dateLabel, author, excerpt, cover, contentHtml, related: relatedPosts(post, posts) }),
     });
 
     await writeFile(path.join(blogDir, `${slug}.html`), html, "utf-8");
-    pageFiles.add(`${slug}.html`);
-    posts.push({ title, slug, excerpt, date, updated, dateLabel, cover });
-
-    console.log(`Built: /blog/${slug}.html`);
+    console.log(`Built: /blog/${slug}.html${faq.length ? ` (${faq.length} FAQs)` : ""}`);
   }
 
   const indexHtml = pageShell({
